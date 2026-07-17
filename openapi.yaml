@@ -1,0 +1,427 @@
+openapi: 3.0.3
+info:
+  title: FirstClub Membership Program API
+  description: >
+    Subscription-based membership program with configurable tiers and benefits. A live copy of
+    this spec is also served at /v3/api-docs (Swagger UI at /swagger-ui.html) whenever the app
+    is running; treat that as the source of truth.
+  version: "1.0.0"
+  contact:
+    name: FirstClub Backend
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Local (Docker Compose or ./scripts/run-local.sh)
+
+tags:
+  - name: Plans
+  - name: Tiers
+  - name: Users
+  - name: Subscriptions
+
+paths:
+  /plans:
+    get:
+      tags: [Plans]
+      summary: List active membership plans
+      description: Cached in-memory (see README Caching section).
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/PlanResponse" }
+
+  /tiers:
+    get:
+      tags: [Tiers]
+      summary: List active tiers with their configured benefits
+      description: Cached in-memory; ordered lowest-to-highest rank.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TierResponse" }
+
+  /users:
+    post:
+      tags: [Users]
+      summary: Create a user
+      description: >
+        No auth/identity system is in scope. This endpoint creates the users the membership APIs
+        operate against.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateUserRequest" }
+      responses:
+        "201":
+          description: Created
+          headers:
+            Location: { schema: { type: string }, description: "/api/v1/users/{id}" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserResponse" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+
+  /users/{userId}:
+    get:
+      tags: [Users]
+      summary: Get a user
+      parameters:
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /users/{userId}/membership:
+    get:
+      tags: [Users]
+      summary: Get the user's current active membership
+      parameters:
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /users/{userId}/orders:
+    post:
+      tags: [Users]
+      summary: Record an order for a user
+      description: >
+        Stand-in for a real checkout/order system (out of scope). Feeds the current calendar
+        month's rolling order-count/order-value stats that MIN_ORDER_COUNT/MIN_ORDER_VALUE tier
+        rules read. Retries automatically (up to 3 attempts) on a transient optimistic-lock
+        conflict.
+      parameters:
+        - $ref: "#/components/parameters/UserId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecordOrderRequest" }
+      responses:
+        "204": { description: Order recorded }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /users/{userId}/tier-evaluation:
+    post:
+      tags: [Users]
+      summary: Evaluate tier-eligibility criteria and auto-upgrade if earned
+      description: >
+        Checks the user's current order stats and cohort against the configured TierRules for
+        every tier ranked above their current one (any one satisfied rule on a tier qualifies for
+        it), and applies the highest tier whose rules are satisfied. Upgrade only; never
+        downgrades automatically.
+      parameters:
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: Evaluated (tierChanged indicates whether an upgrade was applied)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TierEvaluationResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /subscriptions:
+    post:
+      tags: [Subscriptions]
+      summary: Subscribe to a plan + tier
+      description: >
+        Creates a new ACTIVE subscription. A user may have at most one ACTIVE subscription at a
+        time, enforced by a partial unique index at the database level (see the README's
+        Concurrency section).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscribeRequest" }
+      responses:
+        "201":
+          description: Created
+          headers:
+            Location: { schema: { type: string }, description: "/api/v1/subscriptions/{id}" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionResponse" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: User already has an active subscription
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+
+  /subscriptions/{subscriptionId}:
+    get:
+      tags: [Subscriptions]
+      summary: Get a subscription
+      description: >
+        Also lazily transitions the subscription to EXPIRED if it's past its endDate, so the
+        returned status is always accurate as of now.
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /subscriptions/{subscriptionId}/upgrade:
+    put:
+      tags: [Subscriptions]
+      summary: Move to a higher-ranked tier
+      description: >
+        targetTierId must have a strictly higher rank than the subscription's current tier.
+        Concurrent upgrade/downgrade/cancel calls on the same subscription are resolved via
+        optimistic locking: a losing concurrent request gets 409, not a corrupted write.
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangeTierRequest" }
+      responses:
+        "200":
+          description: Tier updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionResponse" }
+        "400":
+          description: targetTierId is not a higher rank than the current tier
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Subscription is not ACTIVE, or was modified concurrently
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+
+  /subscriptions/{subscriptionId}/downgrade:
+    put:
+      tags: [Subscriptions]
+      summary: Move to a lower-ranked tier
+      description: targetTierId must have a strictly lower rank than the subscription's current tier.
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangeTierRequest" }
+      responses:
+        "200":
+          description: Tier updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionResponse" }
+        "400":
+          description: targetTierId is not a lower rank than the current tier
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Subscription is not ACTIVE, or was modified concurrently
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+
+  /subscriptions/{subscriptionId}/cancel:
+    put:
+      tags: [Subscriptions]
+      summary: Cancel a subscription
+      description: >
+        Immediate cancellation, no grace period or period-end option. Modeled as PUT rather than
+        DELETE because nothing is removed; the subscription remains readable afterwards in
+        CANCELLED status.
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionId"
+      responses:
+        "200":
+          description: Cancelled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Subscription is already CANCELLED or EXPIRED
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+
+components:
+  parameters:
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    SubscriptionId:
+      name: subscriptionId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+
+  responses:
+    NotFound:
+      description: Resource does not exist
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+    ValidationError:
+      description: Request validation failed
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ApiErrorResponse" }
+
+  schemas:
+    PlanType:
+      type: string
+      enum: [MONTHLY, QUARTERLY, YEARLY]
+    BenefitType:
+      type: string
+      enum: [FREE_DELIVERY, DISCOUNT_PERCENTAGE, EARLY_ACCESS, PRIORITY_SUPPORT, EXCLUSIVE_COUPON]
+    SubscriptionStatus:
+      type: string
+      enum: [ACTIVE, CANCELLED, EXPIRED]
+    ErrorCode:
+      type: string
+      enum:
+        - RESOURCE_NOT_FOUND
+        - DUPLICATE_ACTIVE_SUBSCRIPTION
+        - INVALID_TIER_TRANSITION
+        - INVALID_SUBSCRIPTION_STATE
+        - CONCURRENT_MODIFICATION
+        - VALIDATION_FAILED
+        - INTERNAL_ERROR
+
+    CreateUserRequest:
+      type: object
+      required: [name, email]
+      properties:
+        name: { type: string, example: "Ada Lovelace" }
+        email: { type: string, format: email, example: "ada@example.com" }
+        cohort: { type: string, nullable: true, example: "STUDENT" }
+
+    SubscribeRequest:
+      type: object
+      required: [userId, planId, tierId]
+      properties:
+        userId: { type: integer, format: int64 }
+        planId: { type: integer, format: int64 }
+        tierId: { type: integer, format: int64 }
+
+    ChangeTierRequest:
+      type: object
+      required: [targetTierId]
+      properties:
+        targetTierId: { type: integer, format: int64 }
+
+    RecordOrderRequest:
+      type: object
+      required: [orderValue]
+      properties:
+        orderValue: { type: number, format: double, exclusiveMinimum: true, minimum: 0, example: 500 }
+
+    UserResponse:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        email: { type: string }
+        cohort: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    PlanResponse:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        planType: { $ref: "#/components/schemas/PlanType" }
+        name: { type: string }
+        price: { type: number, format: double }
+        currency: { type: string, example: "INR" }
+        durationInDays: { type: integer }
+
+    BenefitResponse:
+      type: object
+      properties:
+        type: { $ref: "#/components/schemas/BenefitType" }
+        name: { type: string }
+        description: { type: string }
+        configValue:
+          type: string
+          description: Interpreted per BenefitType, e.g. "10" (a percentage) or "true" (a flag).
+
+    TierResponse:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        code: { type: string, example: "GOLD" }
+        name: { type: string }
+        rank: { type: integer, description: "Higher rank = better tier" }
+        benefits:
+          type: array
+          items: { $ref: "#/components/schemas/BenefitResponse" }
+
+    SubscriptionResponse:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        userId: { type: integer, format: int64 }
+        plan: { $ref: "#/components/schemas/PlanResponse" }
+        tier: { $ref: "#/components/schemas/TierResponse" }
+        status: { $ref: "#/components/schemas/SubscriptionStatus" }
+        startDate: { type: string, format: date }
+        endDate: { type: string, format: date }
+        daysRemaining: { type: integer, format: int64 }
+        version:
+          type: integer
+          format: int64
+          description: Optimistic-lock version; increments on every update.
+
+    TierEvaluationResponse:
+      type: object
+      properties:
+        userId: { type: integer, format: int64 }
+        currentTierCode: { type: string }
+        eligibleTierCode: { type: string }
+        tierChanged: { type: boolean }
+        evaluatedAt: { type: string, format: date-time }
+        subscription: { $ref: "#/components/schemas/SubscriptionResponse" }
+
+    ApiErrorResponse:
+      type: object
+      properties:
+        timestamp: { type: string, format: date-time }
+        status: { type: integer }
+        errorCode: { $ref: "#/components/schemas/ErrorCode" }
+        message: { type: string }
+        path: { type: string }
+        fieldErrors:
+          type: array
+          nullable: true
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              message: { type: string }
